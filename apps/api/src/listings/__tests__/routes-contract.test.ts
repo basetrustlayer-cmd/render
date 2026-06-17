@@ -80,4 +80,24 @@ describe("listing route tenant and ownership contract", () => {
     expect(source).toContain("expiresAt: defaultListingExpiresAt()");
   });
 
+  it("keeps WhispeRM internal listing import service-to-service only", () => {
+    expect(source).toContain('app.post("/internal/whisperm/listings", async (request, reply) => {');
+    expect(source).toContain('request.headers["x-whisperm-internal-key"]');
+    expect(source).toContain("WHISPERM_INTERNAL_API_KEY");
+    expect(source).toContain("hasValidWhispermInternalKey");
+    expect(source).toContain('action: "WHISPERM_LISTING_IMPORTED"');
+    expect(source).toContain('source: "whisperm.integration"');
+  });
+
+  it("imports WhispeRM listings as pending listings with optional images", () => {
+    expect(source).toContain("whispermImportedListingSchema");
+    expect(source).toContain("renderSellerId: z.string().uuid()");
+    expect(source).toContain("sourceCaptureId: z.string().min(1).max(100)");
+    expect(source).toContain("sourceDraftInventoryId: z.string().min(1).max(100)");
+    expect(source).toContain('status: "PENDING"');
+    expect(source).toContain("expiresAt: defaultListingExpiresAt()");
+    expect(source).toContain("cloudinaryId: `whisperm-import:${parsed.data.sourceDraftInventoryId}:${index}`");
+    expect(source).toContain("isCover: index === 0");
+  });
+
 });
