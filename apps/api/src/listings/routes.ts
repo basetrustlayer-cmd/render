@@ -49,6 +49,34 @@ const createListingImageSchema = z.object({
   sortOrder: z.number().int().min(0).max(20).optional()
 });
 
+const whispermImportedListingSchema = z.object({
+  renderSellerId: z.string().uuid(),
+  title: z.string().min(3).max(200),
+  description: z.string().max(5000).optional(),
+  price: z.coerce.number().positive(),
+  priceUnit: z.string().max(20).optional(),
+  category: z.enum(["VEHICLES", "REAL_ESTATE", "ELECTRONICS", "JOBS", "SERVICES", "FASHION"]),
+  condition: z.enum(["NEW", "LIKE_NEW", "GOOD", "FAIR"]).optional(),
+  locationRegion: z.string().max(100).optional(),
+  images: z.array(z.string().url()).max(10).optional(),
+  sourceCaptureId: z.string().min(1).max(100),
+  sourceDraftInventoryId: z.string().min(1).max(100)
+});
+
+function getFirstHeaderValue(value: string | string[] | undefined): string | undefined {
+  if (Array.isArray(value)) return value[0];
+  return value;
+}
+
+function hasValidWhispermInternalKey(value: string | undefined): boolean {
+  const expected = process.env.WHISPERM_INTERNAL_API_KEY;
+  if (!expected || !value) return false;
+
+  const expectedBuffer = Buffer.from(expected);
+  const actualBuffer = Buffer.from(value);
+  return expectedBuffer.length === actualBuffer.length && crypto.timingSafeEqual(expectedBuffer, actualBuffer);
+}
+
 function getTrustLayerClient() {
   const apiKey = process.env.TRUSTLAYER_API_KEY;
   const baseUrl = process.env.TRUSTLAYER_API_URL;
@@ -104,10 +132,10 @@ const listingInclude = {
   }
 };
 
-// ─── Verification level constants ─────────────────────────────────────────────
-// Level 0: browse only — cannot post listings
-// Level 1: phone verified — can post listings, message sellers
-// Level 2: Ghana Card — required for Safe Deal (buyer and seller)
+// â”€â”€â”€ Verification level constants â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// Level 0: browse only â€” cannot post listings
+// Level 1: phone verified â€” can post listings, message sellers
+// Level 2: Ghana Card â€” required for Safe Deal (buyer and seller)
 const LISTING_MIN_VERIFICATION_LEVEL = 1;
 
 // UX-012: categories where trust verification is especially important
@@ -285,7 +313,7 @@ export async function registerListingRoutes(app: FastifyInstance): Promise<void>
     };
 
     return {
-      // UX-012: highValueCategory flag — consumed by listing detail page for trust nudge
+      // UX-012: highValueCategory flag â€” consumed by listing detail page for trust nudge
       listing: {
         ...listing,
         highValueCategory: HIGH_VALUE_CATEGORIES.has(listing.category),
@@ -294,7 +322,79 @@ export async function registerListingRoutes(app: FastifyInstance): Promise<void>
     };
   });
 
-  // ─── POST /listings ──────────────────────────────────────────────────────────
+  // â”€â”€â”€ POST /internal/whisperm/listings â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+  app.post("/internal/whisperm/listings", async (request, reply) => {
+    const providedKey = getFirstHeaderValue(request.headers["x-whisperm-internal-key"]);
+    if (!hasValidWhispermInternalKey(providedKey)) {
+      void writeAuditLog({
+        request,
+        action: "WHISPERM_LISTING_IMPORT_REJECTED",
+        entityType: "INTEGRATION",
+        metadata: { reason: "INVALID_INTERNAL_KEY" }
+      });
+      return reply.code(401).send({ error: "Unauthorized" });
+    }
+
+    const parsed = whispermImportedListingSchema.safeParse(request.body);
+    if (!parsed.success) return reply.code(400).send({ error: "Invalid WhispeRM listing import payload." });
+
+    const seller = await prisma.user.findFirst({
+      where: { id: parsed.data.renderSellerId, isSuspended: false },
+      select: { id: true }
+    });
+
+    if (!seller) return reply.code(404).send({ error: "Render seller not found." });
+
+    const listing = await prisma.listing.create({
+      data: {
+        title: parsed.data.title,
+        description: parsed.data.description,
+        price: parsed.data.price,
+        priceUnit: parsed.data.priceUnit,
+        category: parsed.data.category,
+        condition: parsed.data.condition,
+        locationRegion: parsed.data.locationRegion,
+        sellerId: seller.id,
+        status: "PENDING",
+        expiresAt: defaultListingExpiresAt(),
+        images: parsed.data.images && parsed.data.images.length > 0
+          ? {
+              create: parsed.data.images.map((url, index) => ({
+                url,
+                cloudinaryId: `whisperm-import:${parsed.data.sourceDraftInventoryId}:${index}`,
+                isCover: index === 0,
+                sortOrder: index
+              }))
+            }
+          : undefined
+      },
+      include: listingInclude
+    });
+
+    void writeAuditLog({
+      request,
+      actorUserId: seller.id,
+      action: "WHISPERM_LISTING_IMPORTED",
+      entityType: "LISTING",
+      entityId: listing.id,
+      source: "whisperm.integration",
+      metadata: {
+        sourceCaptureId: parsed.data.sourceCaptureId,
+        sourceDraftInventoryId: parsed.data.sourceDraftInventoryId,
+        status: "PENDING",
+        imageCount: parsed.data.images?.length ?? 0
+      }
+    });
+
+    return reply.code(201).send({
+      listing: {
+        id: listing.id,
+        status: listing.status
+      }
+    });
+  });
+
+  // â”€â”€â”€ POST /listings â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
   app.post("/listings", { preHandler: authenticate }, async (request, reply) => {
     const authUser = requireAuthUser(request);
 
@@ -365,7 +465,7 @@ export async function registerListingRoutes(app: FastifyInstance): Promise<void>
     });
   });
 
-  // ─── POST /listings/:id/publish ──────────────────────────────────────────────
+  // â”€â”€â”€ POST /listings/:id/publish â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
   app.post("/listings/:id/publish", { preHandler: authenticate }, async (request, reply) => {
     const authUser = requireAuthUser(request);
     const params = z.object({ id: z.string().uuid() }).safeParse(request.params);
